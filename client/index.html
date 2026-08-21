@@ -17,8 +17,12 @@
       <h1 id="auth-title">Bem-vindo de volta!</h1>
       <p id="auth-subtitle" class="auth-subtitle">Que bom te ver de novo!</p>
       <form id="auth-form">
-        <label>NOME DE USUÁRIO</label>
-        <input id="auth-username" type="text" autocomplete="username" required />
+        <div id="auth-username-group" class="hidden">
+          <label>NOME DE USUÁRIO</label>
+          <input id="auth-username" type="text" autocomplete="username" minlength="3" maxlength="24" />
+        </div>
+        <label>E-MAIL</label>
+        <input id="auth-email" type="email" autocomplete="email" required />
         <label>SENHA</label>
         <input id="auth-password" type="password" autocomplete="current-password" required />
         <p id="auth-error" class="auth-error hidden"></p>
@@ -36,7 +40,6 @@
   <!-- áudio remoto para chamadas de voz -->
   <div id="voice-audio-container" style="display:none"></div>
 
-  <script src="/socket.io/socket.io.js"></script>
-  <script src="app.js"></script>
+  <script type="module" src="/app.js"></script>
 </body>
 </html>

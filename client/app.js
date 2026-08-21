@@ -1,3 +1,5 @@
+import "./supabase-adapter.js";
+
 /* ============================================================
    Discord 2 — frontend (vanilla JS, sem build step)
    ============================================================ */
@@ -53,14 +55,16 @@ function avatarHtml(profile, size = 32, { status = false, className = "" } = {})
 
 function saveUser(user, token = state.token) {
   state.user = user;
-  state.token = token;
-  localStorage.setItem("d2_user", JSON.stringify(user));
-  localStorage.setItem("d2_token", token);
+  state.token = token || state.token;
+  // A sessão segura agora é mantida pelo Supabase Auth e continua válida
+  // quando uma nova versão é publicada.
+  localStorage.removeItem("d2_user");
+  localStorage.removeItem("d2_token");
 }
 
 const state = {
-  token: localStorage.getItem("d2_token") || null,
-  user: JSON.parse(localStorage.getItem("d2_user") || "null"),
+  token: null,
+  user: null,
   servers: [],
   currentServerId: null,
   currentChannelId: null,
@@ -73,6 +77,7 @@ const state = {
 
 /* ---------------- API helper ---------------- */
 async function api(path, { method = "GET", body } = {}) {
+  if (window.janjaApi) return window.janjaApi.request(path, { method, body });
   const res = await fetch("/api" + path, {
     method,
     headers: {
@@ -104,6 +109,7 @@ const authSubmit = document.getElementById("auth-submit");
 const authToggleText = document.getElementById("auth-toggle-text");
 const authToggleLink = document.getElementById("auth-toggle-link");
 const authError = document.getElementById("auth-error");
+const authUsernameGroup = document.getElementById("auth-username-group");
 
 function renderAuthMode() {
   if (state.isRegisterMode) {
@@ -112,12 +118,14 @@ function renderAuthMode() {
     authSubmit.textContent = "Cadastrar";
     authToggleText.textContent = "Já tem uma conta?";
     authToggleLink.textContent = "Entrar";
+    authUsernameGroup.classList.remove("hidden");
   } else {
     authTitle.textContent = "Bem-vindo de volta!";
     authSubtitle.textContent = "Que bom te ver de novo!";
     authSubmit.textContent = "Entrar";
     authToggleText.textContent = "Precisa de uma conta?";
     authToggleLink.textContent = "Cadastre-se";
+    authUsernameGroup.classList.add("hidden");
   }
 }
 
@@ -131,15 +139,23 @@ authToggleLink.addEventListener("click", (e) => {
 authForm.addEventListener("submit", async (e) => {
   e.preventDefault();
   const username = document.getElementById("auth-username").value.trim();
+  const email = document.getElementById("auth-email").value.trim();
   const password = document.getElementById("auth-password").value;
   authError.classList.add("hidden");
   try {
     const data = await api(state.isRegisterMode ? "/auth/register" : "/auth/login", {
       method: "POST",
-      body: { username, password },
+      body: { username, email, password },
     });
+    if (data.requires_email_confirmation) {
+      authError.textContent = data.message;
+      authError.classList.add("auth-success");
+      authError.classList.remove("hidden");
+      return;
+    }
     loginSuccess(data);
   } catch (err) {
+    authError.classList.remove("auth-success");
     authError.textContent = err.message;
     authError.classList.remove("hidden");
   }
@@ -150,11 +166,12 @@ function loginSuccess(data) {
   boot();
 }
 
-function logout() {
+async function logout() {
   if (state.voice.localStream) state.voice.localStream.getTracks().forEach((track) => track.stop());
   stopAllVoiceMonitors();
   document.getElementById("voice-call-overlay")?.remove();
   if (state.socket) state.socket.disconnect();
+  try { await window.janjaAuth?.signOut(); } catch (error) {}
   localStorage.removeItem("d2_token");
   localStorage.removeItem("d2_user");
   Object.assign(state, {
@@ -240,6 +257,10 @@ function playCallSound(kind) {
 /* ---------------- SOCKET.IO ---------------- */
 function connectSocket() {
   state.socket = io({ auth: { token: state.token } });
+
+  state.socket.on("adapter_error", ({ message }) => {
+    toast(message || "Falha na conexão em tempo real");
+  });
 
   state.socket.on("new_message", ({ channelId, message }) => {
     if (!state.messages[channelId]) state.messages[channelId] = [];
@@ -1546,7 +1567,8 @@ function escapeHtml(str) {
   return (str || "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 function fmtTime(iso) {
-  const d = new Date(iso + "Z");
+  const value = /(?:z|[+-]\d{2}:?\d{2})$/i.test(iso || "") ? iso : `${iso}Z`;
+  const d = new Date(value);
   return d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
 }
 
@@ -1842,9 +1864,19 @@ function renderMembersSidebar() {
 }
 
 /* ---------------- INIT ---------------- */
-if (state.token && state.user) {
-  boot();
-} else {
+async function initializeApp() {
+  try {
+    const session = await window.janjaAuth?.getSession();
+    if (session?.access_token) {
+      state.token = session.access_token;
+      await boot();
+      return;
+    }
+  } catch (error) {
+    console.warn("Não foi possível restaurar a sessão", error);
+  }
   authScreen.classList.remove("hidden");
   renderAuthMode();
 }
+
+initializeApp();

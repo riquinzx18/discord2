@@ -55,6 +55,7 @@ input, select, textarea { font-family: inherit; }
 }
 .auth-card input:focus { box-shadow: 0 0 0 2px var(--blurple); }
 .auth-error { color: var(--red); font-size: 13px; text-align: left; margin: 8px 0 0; }
+.auth-error.auth-success { color: var(--green); }
 .auth-card button[type=submit] {
   width: 100%; margin-top: 20px; background: var(--blurple); border: none; color: #fff;
   padding: 12px; border-radius: 4px; font-size: 15px; font-weight: 600;

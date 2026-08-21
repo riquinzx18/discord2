@@ -4,7 +4,11 @@
   "description": "Um clone funcional do Discord: contas de verdade, servidores, canais, cargos com permissões, chat em tempo real e chamadas de voz. Roda inteiramente na sua máquina, de graça.",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "build": "npm --prefix client ci && npm --prefix client run build",
+    "test": "npm --prefix client run build"
+  },
+  "engines": {
+    "node": ">=22"
   },
   "keywords": [],
   "author": "",
