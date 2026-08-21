@@ -82,7 +82,8 @@ router.get("/:id", (req, res) => {
 
   const members = db
     .prepare(
-      `SELECT sm.id as member_id, sm.nickname, u.id as user_id, u.username, u.avatar_color
+      `SELECT sm.id as member_id, sm.nickname, u.id as user_id, u.username,
+              u.avatar_color, u.avatar_url, u.custom_status, u.about_me
        FROM server_members sm JOIN users u ON u.id = sm.user_id
        WHERE sm.server_id = ?`
     )
