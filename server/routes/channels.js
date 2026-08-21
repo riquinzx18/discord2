@@ -71,7 +71,8 @@ router.get("/:id/messages", (req, res) => {
 
   const rows = db
     .prepare(
-      `SELECT m.id, m.content, m.created_at, u.id as user_id, u.username, u.avatar_color
+      `SELECT m.id, m.content, m.created_at, u.id as user_id, u.username,
+              u.avatar_color
        FROM messages m JOIN users u ON u.id = m.user_id
        WHERE m.channel_id = ? ORDER BY m.created_at ASC LIMIT 200`
     )

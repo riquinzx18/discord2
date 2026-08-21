@@ -17,7 +17,8 @@ const httpServer = http.createServer(app);
 const io = new Server(httpServer, { cors: { origin: "*" } });
 
 app.use(cors());
-app.use(express.json());
+// Fotos de perfil são enviadas como data URL; o limite evita uploads exagerados.
+app.use(express.json({ limit: "3mb" }));
 
 app.use("/api/auth", authRoutes);
 app.use("/api/servers", serverRoutes);

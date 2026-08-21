@@ -11,17 +11,38 @@ function channelServerId(channelId) {
   return row?.server_id;
 }
 
+function publicUser(userId) {
+  const row = db
+    .prepare(
+      `SELECT id, username, avatar_color, avatar_url, custom_status, about_me
+       FROM users WHERE id = ?`
+    )
+    .get(userId);
+  if (!row) return null;
+  return { ...row, avatar_url: row.avatar_url || null };
+}
+
 function setupSocket(io) {
   io.use((socket, next) => {
     try {
       const token = socket.handshake.auth?.token;
       const payload = jwt.verify(token, JWT_SECRET);
-      socket.user = payload; // { id, username }
+      socket.user = payload;
       next();
-    } catch (e) {
+    } catch (error) {
       next(new Error("unauthorized"));
     }
   });
+
+  function describePeer(socketId) {
+    const peerSocket = io.sockets.sockets.get(socketId);
+    if (!peerSocket) return null;
+    return {
+      socketId,
+      user: publicUser(peerSocket.user.id),
+      voiceState: peerSocket.data.voiceState || { muted: false, camera: false },
+    };
+  }
 
   io.on("connection", (socket) => {
     // ---------- CHAT DE TEXTO ----------
@@ -46,7 +67,8 @@ function setupSocket(io) {
 
       const row = db
         .prepare(
-          `SELECT m.id, m.content, m.created_at, u.id as user_id, u.username, u.avatar_color
+          `SELECT m.id, m.content, m.created_at, u.id as user_id, u.username,
+                  u.avatar_color
            FROM messages m JOIN users u ON u.id = m.user_id WHERE m.id = ?`
         )
         .get(info.lastInsertRowid);
@@ -55,39 +77,62 @@ function setupSocket(io) {
     });
 
     socket.on("typing", ({ channelId }) => {
-      socket.to(`channel:${channelId}`).emit("user_typing", { channelId, username: socket.user.username });
+      const latestUser = publicUser(socket.user.id);
+      socket.to(`channel:${channelId}`).emit("user_typing", {
+        channelId,
+        username: latestUser?.username || socket.user.username,
+      });
     });
 
-    // ---------- CHAMADAS DE VOZ/VÍDEO (sinalização WebRTC, malha ponto-a-ponto) ----------
+    // ---------- CHAMADAS DE VOZ/VÍDEO ----------
     socket.on("voice_join", ({ channelId }) => {
       const serverId = channelServerId(channelId);
       if (!serverId || !getMembership(serverId, socket.user.id)) return;
+      if (socket.data.voiceRoom) leaveVoice(socket);
 
       const room = `voice:${channelId}`;
       if (!voiceRooms.has(room)) voiceRooms.set(room, new Set());
       const peers = voiceRooms.get(room);
+      const existingPeers = [...peers].map(describePeer).filter(Boolean);
 
-      // avisa quem já estava na sala sobre o novo peer, e vice-versa
-      const existingPeers = [...peers];
       socket.join(room);
       peers.add(socket.id);
-
-      socket.emit("voice_peers", { peers: existingPeers, self: { socketId: socket.id, username: socket.user.username } });
-      socket.to(room).emit("voice_user_joined", { socketId: socket.id, username: socket.user.username });
       socket.data.voiceRoom = room;
+      socket.data.voiceState = { muted: false, camera: false };
+
+      const self = {
+        socketId: socket.id,
+        user: publicUser(socket.user.id),
+        voiceState: socket.data.voiceState,
+      };
+      socket.emit("voice_peers", { peers: existingPeers, self });
+      socket.to(room).emit("voice_user_joined", self);
     });
 
-    socket.on("voice_signal", ({ to, signal }) => {
-      io.to(to).emit("voice_signal", { from: socket.id, signal, username: socket.user.username });
+    socket.on("voice_state", ({ muted, camera }) => {
+      const room = socket.data.voiceRoom;
+      if (!room) return;
+      socket.data.voiceState = { muted: Boolean(muted), camera: Boolean(camera) };
+      socket.to(room).emit("voice_user_state", {
+        socketId: socket.id,
+        voiceState: socket.data.voiceState,
+      });
     });
 
-    socket.on("voice_leave", () => {
-      leaveVoice(socket);
+    socket.on("voice_signal", ({ to, signal } = {}) => {
+      if (!socket.data.voiceRoom) return;
+      if (typeof to !== "string" || !signal || typeof signal !== "object") return;
+      const target = io.sockets.sockets.get(to);
+      if (!target || target.data.voiceRoom !== socket.data.voiceRoom) return;
+      io.to(to).emit("voice_signal", {
+        from: socket.id,
+        signal,
+        user: publicUser(socket.user.id),
+      });
     });
 
-    socket.on("disconnect", () => {
-      leaveVoice(socket);
-    });
+    socket.on("voice_leave", () => leaveVoice(socket));
+    socket.on("disconnect", () => leaveVoice(socket));
   });
 
   function leaveVoice(socket) {
@@ -101,6 +146,7 @@ function setupSocket(io) {
     socket.to(room).emit("voice_user_left", { socketId: socket.id });
     socket.leave(room);
     socket.data.voiceRoom = null;
+    socket.data.voiceState = null;
   }
 }
 

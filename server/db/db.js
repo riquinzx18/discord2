@@ -1,7 +1,7 @@
 const Database = require("better-sqlite3");
 const path = require("path");
 
-const db = new Database(path.join(__dirname, "discord2.db"));
+const db = new Database(process.env.DB_PATH || path.join(__dirname, "discord2.db"));
 db.pragma("journal_mode = WAL");
 db.pragma("foreign_keys = ON");
 
@@ -11,6 +11,9 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT UNIQUE NOT NULL,
   password_hash TEXT NOT NULL,
   avatar_color TEXT NOT NULL DEFAULT '#5865f2',
+  avatar_url TEXT,
+  custom_status TEXT NOT NULL DEFAULT '',
+  about_me TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -75,5 +78,15 @@ CREATE INDEX IF NOT EXISTS idx_channels_server ON channels(server_id);
 CREATE INDEX IF NOT EXISTS idx_roles_server ON roles(server_id);
 CREATE INDEX IF NOT EXISTS idx_members_server ON server_members(server_id);
 `);
+
+// Migra bancos criados por versões anteriores sem apagar contas ou mensagens.
+const userColumns = new Set(db.prepare("PRAGMA table_info(users)").all().map((column) => column.name));
+if (!userColumns.has("avatar_url")) db.exec("ALTER TABLE users ADD COLUMN avatar_url TEXT");
+if (!userColumns.has("custom_status")) {
+  db.exec("ALTER TABLE users ADD COLUMN custom_status TEXT NOT NULL DEFAULT ''");
+}
+if (!userColumns.has("about_me")) {
+  db.exec("ALTER TABLE users ADD COLUMN about_me TEXT NOT NULL DEFAULT ''");
+}
 
 module.exports = db;

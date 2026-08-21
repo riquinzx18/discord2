@@ -5,6 +5,42 @@
 const AVATAR_COLORS = ["#f23f43", "#f0b232", "#23a55a", "#5865f2", "#eb459e", "#faa61a"];
 function initials(name) { return (name || "?").slice(0, 2).toUpperCase(); }
 
+function createVoiceState() {
+  return {
+    channelId: null,
+    socketId: null,
+    pcs: {},
+    localStream: null,
+    muted: false,
+    cameraEnabled: false,
+    participants: {},
+    remoteStreams: {},
+    speaking: {},
+    monitors: {},
+    callOpen: false,
+  };
+}
+
+function avatarHtml(profile, size = 32, { status = false, className = "" } = {}) {
+  const color = /^#[0-9a-f]{6}$/i.test(profile?.avatar_color || "") ? profile.avatar_color : "#5865f2";
+  const image = profile?.avatar_url
+    ? `<img class="avatar-image" src="${escapeHtml(profile.avatar_url)}" alt="Foto de ${escapeHtml(profile.username || "perfil")}" />`
+    : escapeHtml(initials(profile?.username));
+  return `
+    <div class="avatar ${className}" style="width:${size}px;height:${size}px;background:${color};font-size:${Math.max(11, Math.round(size * 0.36))}px;">
+      ${image}
+      ${status ? '<span class="status-dot" style="width:8px;height:8px;background:var(--green);"></span>' : ""}
+    </div>
+  `;
+}
+
+function saveUser(user, token = state.token) {
+  state.user = user;
+  state.token = token;
+  localStorage.setItem("d2_user", JSON.stringify(user));
+  localStorage.setItem("d2_token", token);
+}
+
 const state = {
   token: localStorage.getItem("d2_token") || null,
   user: JSON.parse(localStorage.getItem("d2_user") || "null"),
@@ -15,7 +51,7 @@ const state = {
   messages: {},                 // channelId -> [messages]
   socket: null,
   isRegisterMode: false,
-  voice: { channelId: null, socketId: null, peers: {}, pcs: {}, localStream: null, muted: false, participants: {} },
+  voice: createVoiceState(),
 };
 
 /* ---------------- API helper ---------------- */
@@ -93,20 +129,20 @@ authForm.addEventListener("submit", async (e) => {
 });
 
 function loginSuccess(data) {
-  state.token = data.token;
-  state.user = data.user;
-  localStorage.setItem("d2_token", data.token);
-  localStorage.setItem("d2_user", JSON.stringify(data.user));
+  saveUser(data.user, data.token);
   boot();
 }
 
 function logout() {
+  if (state.voice.localStream) state.voice.localStream.getTracks().forEach((track) => track.stop());
+  stopAllVoiceMonitors();
+  document.getElementById("voice-call-overlay")?.remove();
   if (state.socket) state.socket.disconnect();
   localStorage.removeItem("d2_token");
   localStorage.removeItem("d2_user");
   Object.assign(state, {
     token: null, user: null, servers: [], currentServerId: null, currentChannelId: null,
-    serverDetail: null, messages: {}, socket: null,
+    serverDetail: null, messages: {}, socket: null, voice: createVoiceState(),
   });
   authScreen.classList.remove("hidden");
   appRoot.classList.add("hidden");
@@ -116,6 +152,8 @@ function logout() {
 /* ---------------- BOOT ---------------- */
 async function boot() {
   try {
+    const freshUser = await api("/auth/me");
+    saveUser(freshUser);
     state.servers = await api("/servers");
   } catch (e) {
     return logout();
@@ -128,6 +166,28 @@ async function boot() {
   } else {
     renderApp();
   }
+}
+
+function upsertVoiceParticipant(peer) {
+  const socketId = typeof peer === "string" ? peer : peer?.socketId;
+  if (!socketId) return null;
+  const previous = state.voice.participants[socketId] || {};
+  const user = typeof peer === "string" ? {} : (peer.user || {});
+  const voiceState = typeof peer === "string" ? {} : (peer.voiceState || {});
+  state.voice.participants[socketId] = {
+    ...previous,
+    ...user,
+    username: user.username || previous.username || "Participante",
+    muted: voiceState.muted ?? previous.muted ?? false,
+    camera: voiceState.camera ?? previous.camera ?? false,
+  };
+  return socketId;
+}
+
+function refreshVoiceSurfaces() {
+  if (document.getElementById("voice-bar")) renderVoiceBar();
+  if (document.getElementById("channel-list")) renderChannelList();
+  if (document.getElementById("voice-call-overlay")) renderVoiceCallGrid();
 }
 
 /* ---------------- SOCKET.IO ---------------- */
@@ -152,35 +212,59 @@ function connectSocket() {
   // ---- voz ----
   state.socket.on("voice_peers", ({ peers, self }) => {
     state.voice.socketId = self.socketId;
-    peers.forEach((peerId) => createPeerConnection(peerId, true));
+    (peers || []).forEach((peer) => {
+      const peerId = upsertVoiceParticipant(peer);
+      if (peerId) createPeerConnection(peerId, true);
+    });
+    refreshVoiceSurfaces();
   });
-  state.socket.on("voice_user_joined", ({ socketId, username }) => {
-    state.voice.participants[socketId] = username;
-    createPeerConnection(socketId, false);
-    renderVoiceBar();
+  state.socket.on("voice_user_joined", (peer) => {
+    const socketId = upsertVoiceParticipant(peer);
+    if (socketId) createPeerConnection(socketId, false);
+    refreshVoiceSurfaces();
+  });
+  state.socket.on("voice_user_state", ({ socketId, voiceState }) => {
+    const participant = state.voice.participants[socketId];
+    if (!participant) return;
+    Object.assign(participant, {
+      muted: Boolean(voiceState?.muted),
+      camera: Boolean(voiceState?.camera),
+    });
+    refreshVoiceSurfaces();
   });
   state.socket.on("voice_user_left", ({ socketId }) => {
     delete state.voice.participants[socketId];
+    delete state.voice.remoteStreams[socketId];
+    stopSpeakingMonitor(socketId);
     const pc = state.voice.pcs[socketId];
     if (pc) { pc.close(); delete state.voice.pcs[socketId]; }
     const audioEl = document.getElementById("audio-" + socketId);
     if (audioEl) audioEl.remove();
-    renderVoiceBar();
+    refreshVoiceSurfaces();
   });
-  state.socket.on("voice_signal", async ({ from, signal, username }) => {
-    if (username) state.voice.participants[from] = username;
+  state.socket.on("voice_signal", async ({ from, signal, user }) => {
+    if (!from || !signal || (!signal.type && !signal.candidate)) return;
+    if (user) upsertVoiceParticipant({ socketId: from, user });
     let pc = state.voice.pcs[from];
     if (!pc) pc = createPeerConnection(from, false);
 
     if (signal.type === "offer") {
-      await pc.setRemoteDescription(new RTCSessionDescription(signal));
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      state.socket.emit("voice_signal", { to: from, signal: pc.localDescription });
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(signal));
+        await flushPendingIceCandidates(pc);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        state.socket.emit("voice_signal", { to: from, signal: pc.localDescription });
+      } catch (error) {
+        console.warn("Não foi possível responder à chamada", error);
+      }
     } else if (signal.type === "answer") {
-      await pc.setRemoteDescription(new RTCSessionDescription(signal));
+      try {
+        await pc.setRemoteDescription(new RTCSessionDescription(signal));
+        await flushPendingIceCandidates(pc);
+      } catch (error) {}
     } else if (signal.candidate) {
-      try { await pc.addIceCandidate(signal); } catch (e) {}
+      try { await addOrQueueIceCandidate(pc, signal); } catch (error) {}
     }
   });
 }
@@ -193,10 +277,32 @@ const ICE_SERVERS = [
   // { urls: "turn:SEU_TURN_SERVER", username: "user", credential: "pass" },
 ];
 
+async function addOrQueueIceCandidate(pc, signal) {
+  const candidate = new RTCIceCandidate(signal);
+  if (pc.remoteDescription) {
+    await pc.addIceCandidate(candidate);
+    return;
+  }
+  if (!pc.pendingIceCandidates) pc.pendingIceCandidates = [];
+  pc.pendingIceCandidates.push(candidate);
+}
+
+async function flushPendingIceCandidates(pc) {
+  const pending = pc.pendingIceCandidates || [];
+  pc.pendingIceCandidates = [];
+  for (const candidate of pending) {
+    await pc.addIceCandidate(candidate);
+  }
+}
+
 function createPeerConnection(peerId, isInitiator) {
   if (state.voice.pcs[peerId]) return state.voice.pcs[peerId];
   const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
   state.voice.pcs[peerId] = pc;
+
+  if (isInitiator) {
+    pc.onnegotiationneeded = () => sendVoiceOffer(peerId, pc);
+  }
 
   if (state.voice.localStream) {
     state.voice.localStream.getTracks().forEach((track) => pc.addTrack(track, state.voice.localStream));
@@ -207,6 +313,8 @@ function createPeerConnection(peerId, isInitiator) {
   };
 
   pc.ontrack = (e) => {
+    const remoteStream = e.streams[0];
+    state.voice.remoteStreams[peerId] = remoteStream;
     let audioEl = document.getElementById("audio-" + peerId);
     if (!audioEl) {
       audioEl = document.createElement("audio");
@@ -214,32 +322,113 @@ function createPeerConnection(peerId, isInitiator) {
       audioEl.autoplay = true;
       document.getElementById("voice-audio-container").appendChild(audioEl);
     }
-    audioEl.srcObject = e.streams[0];
+    audioEl.srcObject = remoteStream;
+    audioEl.play().catch(() => {});
+    if (remoteStream.getAudioTracks().length) startSpeakingMonitor(peerId, remoteStream);
+    e.track.addEventListener("ended", () => renderVoiceCallGrid());
+    e.track.addEventListener("mute", () => renderVoiceCallGrid());
+    e.track.addEventListener("unmute", () => renderVoiceCallGrid());
+    renderVoiceCallGrid();
   };
 
-  if (isInitiator) {
-    pc.onnegotiationneeded = async () => {
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      state.socket.emit("voice_signal", { to: peerId, signal: pc.localDescription });
-    };
-  }
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed"].includes(pc.connectionState)) {
+      stopSpeakingMonitor(peerId);
+    }
+  };
 
   return pc;
 }
 
+async function sendVoiceOffer(peerId, pc) {
+  if (!pc || pc.signalingState !== "stable") return;
+  try {
+    const offer = await pc.createOffer();
+    if (pc.signalingState !== "stable") return;
+    await pc.setLocalDescription(offer);
+    state.socket.emit("voice_signal", { to: peerId, signal: pc.localDescription });
+  } catch (error) {
+    console.warn("Não foi possível atualizar a chamada", error);
+  }
+}
+
+function startSpeakingMonitor(participantId, stream) {
+  if (!stream?.getAudioTracks().length) return;
+  stopSpeakingMonitor(participantId);
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+  try {
+    const context = new AudioContextClass();
+    const source = context.createMediaStreamSource(stream);
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 512;
+    analyser.smoothingTimeConstant = 0.55;
+    source.connect(analyser);
+    const samples = new Uint8Array(analyser.fftSize);
+    const monitor = { context, source, analyser, raf: null };
+    state.voice.monitors[participantId] = monitor;
+
+    const tick = () => {
+      if (state.voice.monitors[participantId] !== monitor) return;
+      analyser.getByteTimeDomainData(samples);
+      let sum = 0;
+      for (const sample of samples) {
+        const normalized = (sample - 128) / 128;
+        sum += normalized * normalized;
+      }
+      const audioEnabled = stream.getAudioTracks().some((track) => track.enabled && track.readyState === "live");
+      const speaking = audioEnabled && Math.sqrt(sum / samples.length) > 0.035;
+      if (state.voice.speaking[participantId] !== speaking) {
+        state.voice.speaking[participantId] = speaking;
+        updateSpeakingCards(participantId, speaking);
+      }
+      monitor.raf = requestAnimationFrame(tick);
+    };
+    tick();
+  } catch (error) {
+    console.warn("Detecção de voz indisponível", error);
+  }
+}
+
+function updateSpeakingCards(participantId, speaking) {
+  document.querySelectorAll("[data-participant-id]").forEach((card) => {
+    if (card.dataset.participantId === participantId) card.classList.toggle("speaking", speaking);
+  });
+}
+
+function stopSpeakingMonitor(participantId) {
+  const monitor = state.voice.monitors[participantId];
+  if (!monitor) return;
+  if (monitor.raf) cancelAnimationFrame(monitor.raf);
+  monitor.source?.disconnect();
+  monitor.context?.close().catch(() => {});
+  delete state.voice.monitors[participantId];
+  delete state.voice.speaking[participantId];
+}
+
+function stopAllVoiceMonitors() {
+  Object.keys(state.voice.monitors || {}).forEach(stopSpeakingMonitor);
+}
+
 async function joinVoiceChannel(channelId) {
-  if (state.voice.channelId === channelId) return;
+  if (state.voice.channelId === channelId) {
+    openVoiceCall();
+    return;
+  }
   if (state.voice.channelId) leaveVoiceChannel();
 
   try {
-    state.voice.localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const localStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    state.voice = createVoiceState();
+    state.voice.localStream = localStream;
   } catch (e) {
     toast("Não foi possível acessar o microfone: " + e.message);
     return;
   }
   state.voice.channelId = channelId;
-  state.voice.participants = {};
+  startSpeakingMonitor("self", state.voice.localStream);
   state.socket.emit("voice_join", { channelId });
   renderApp();
 }
@@ -249,8 +438,10 @@ function leaveVoiceChannel() {
   state.socket.emit("voice_leave");
   Object.values(state.voice.pcs).forEach((pc) => pc.close());
   if (state.voice.localStream) state.voice.localStream.getTracks().forEach((t) => t.stop());
+  stopAllVoiceMonitors();
   document.getElementById("voice-audio-container").innerHTML = "";
-  state.voice = { channelId: null, socketId: null, peers: {}, pcs: {}, localStream: null, muted: false, participants: {} };
+  closeVoiceCall();
+  state.voice = createVoiceState();
   renderApp();
 }
 
@@ -258,7 +449,184 @@ function toggleMute() {
   if (!state.voice.localStream) return;
   state.voice.muted = !state.voice.muted;
   state.voice.localStream.getAudioTracks().forEach((t) => (t.enabled = !state.voice.muted));
-  renderVoiceBar();
+  if (state.voice.muted) {
+    state.voice.speaking.self = false;
+    updateSpeakingCards("self", false);
+  }
+  emitVoiceState();
+  refreshVoiceSurfaces();
+  renderVoiceCallControls();
+}
+
+async function toggleCamera() {
+  if (!state.voice.localStream) return;
+  try {
+    if (state.voice.cameraEnabled) {
+      state.voice.cameraEnabled = false;
+      removeLocalVideoTracks();
+    } else {
+      const cameraStream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+      });
+      const videoTrack = cameraStream.getVideoTracks()[0];
+      if (!videoTrack) throw new Error("Nenhuma câmera foi encontrada.");
+      state.voice.localStream.addTrack(videoTrack);
+      Object.values(state.voice.pcs).forEach((pc) => pc.addTrack(videoTrack, state.voice.localStream));
+      videoTrack.addEventListener("ended", async () => {
+        if (!state.voice.localStream?.getVideoTracks().includes(videoTrack)) return;
+        state.voice.cameraEnabled = false;
+        removeLocalVideoTracks();
+        emitVoiceState();
+        await renegotiateVoicePeers();
+        renderVoiceCallGrid();
+        renderVoiceCallControls();
+      });
+      state.voice.cameraEnabled = true;
+    }
+
+    emitVoiceState();
+    await renegotiateVoicePeers();
+    renderVoiceCallGrid();
+    renderVoiceCallControls();
+  } catch (error) {
+    toast("Não foi possível acessar a câmera: " + error.message);
+  }
+}
+
+function removeLocalVideoTracks() {
+  if (!state.voice.localStream) return;
+  Object.values(state.voice.pcs).forEach((pc) => {
+    pc.getSenders()
+      .filter((sender) => sender.track?.kind === "video")
+      .forEach((sender) => {
+        try { pc.removeTrack(sender); } catch (error) {}
+      });
+  });
+  state.voice.localStream.getVideoTracks().forEach((track) => {
+    if (track.readyState !== "ended") track.stop();
+    state.voice.localStream.removeTrack(track);
+  });
+}
+
+async function renegotiateVoicePeers() {
+  await Promise.all(
+    Object.entries(state.voice.pcs).map(([peerId, pc]) => sendVoiceOffer(peerId, pc))
+  );
+}
+
+function emitVoiceState() {
+  if (!state.voice.channelId || !state.socket) return;
+  state.socket.emit("voice_state", {
+    muted: state.voice.muted,
+    camera: state.voice.cameraEnabled,
+  });
+}
+
+function openVoiceCall() {
+  if (!state.voice.channelId) return;
+  document.getElementById("voice-call-overlay")?.remove();
+  state.voice.callOpen = true;
+  const channel = state.serverDetail?.channels.find((item) => item.id === state.voice.channelId);
+  const overlay = document.createElement("div");
+  overlay.id = "voice-call-overlay";
+  overlay.className = "voice-call-overlay";
+  overlay.innerHTML = `
+    <section class="voice-call-window" aria-label="Chamada em ${escapeHtml(channel?.name || "voz")}">
+      <header class="voice-call-header">
+        <div>
+          <span class="voice-live-dot"></span>
+          <strong>${escapeHtml(channel?.name || "Sala de voz")}</strong>
+          <small>Conectado por voz</small>
+        </div>
+        <button class="call-close" id="close-call-view" title="Fechar visualização">×</button>
+      </header>
+      <div class="voice-call-grid" id="voice-call-grid"></div>
+      <footer class="voice-call-controls">
+        <button class="call-control" id="call-mute-btn" title="Microfone"></button>
+        <button class="call-control" id="call-camera-btn" title="Câmera"></button>
+        <button class="call-control call-disconnect" id="call-disconnect-btn" title="Desconectar">☎</button>
+      </footer>
+    </section>
+  `;
+  document.body.appendChild(overlay);
+  overlay.querySelector("#close-call-view").onclick = closeVoiceCall;
+  overlay.querySelector("#call-mute-btn").onclick = toggleMute;
+  overlay.querySelector("#call-camera-btn").onclick = toggleCamera;
+  overlay.querySelector("#call-disconnect-btn").onclick = leaveVoiceChannel;
+  renderVoiceCallGrid();
+  renderVoiceCallControls();
+}
+
+function closeVoiceCall() {
+  state.voice.callOpen = false;
+  document.getElementById("voice-call-overlay")?.remove();
+}
+
+function renderVoiceCallControls() {
+  const muteButton = document.getElementById("call-mute-btn");
+  const cameraButton = document.getElementById("call-camera-btn");
+  if (muteButton) {
+    muteButton.classList.toggle("disabled", state.voice.muted);
+    muteButton.textContent = state.voice.muted ? "🔇" : "🎙️";
+    muteButton.title = state.voice.muted ? "Ativar microfone" : "Desativar microfone";
+  }
+  if (cameraButton) {
+    cameraButton.classList.toggle("active", state.voice.cameraEnabled);
+    cameraButton.textContent = state.voice.cameraEnabled ? "📹" : "📷";
+    cameraButton.title = state.voice.cameraEnabled ? "Desligar câmera" : "Ligar câmera";
+  }
+}
+
+function renderVoiceCallGrid() {
+  const grid = document.getElementById("voice-call-grid");
+  if (!grid || !state.voice.channelId) return;
+  const participants = [
+    {
+      id: "self",
+      user: state.user,
+      stream: state.voice.localStream,
+      camera: state.voice.cameraEnabled,
+      muted: state.voice.muted,
+      self: true,
+    },
+    ...Object.entries(state.voice.participants).map(([id, participant]) => ({
+      id,
+      user: participant,
+      stream: state.voice.remoteStreams[id],
+      camera: Boolean(participant.camera),
+      muted: Boolean(participant.muted),
+      self: false,
+    })),
+  ];
+
+  grid.className = `voice-call-grid participant-count-${Math.min(participants.length, 6)}`;
+  grid.innerHTML = participants.map((participant) => {
+    const hasLiveVideo = participant.camera && participant.stream?.getVideoTracks().some(
+      (track) => track.readyState === "live" && track.enabled
+    );
+    return `
+      <article class="voice-participant-card ${state.voice.speaking[participant.id] ? "speaking" : ""}"
+               data-participant-id="${escapeHtml(participant.id)}">
+        <div class="participant-media">
+          ${hasLiveVideo
+            ? `<video class="${participant.self ? "self-video" : ""}" data-video-id="${escapeHtml(participant.id)}" autoplay playsinline muted></video>`
+            : avatarHtml(participant.user, 104, { className: "call-avatar" })}
+        </div>
+        <div class="participant-info">
+          <span>${escapeHtml(participant.user?.username || "Participante")}${participant.self ? " (você)" : ""}</span>
+          ${participant.muted ? '<span class="participant-muted" title="Microfone desativado">🔇</span>' : ""}
+        </div>
+      </article>
+    `;
+  }).join("");
+
+  grid.querySelectorAll("video[data-video-id]").forEach((video) => {
+    const participantId = video.dataset.videoId;
+    const stream = participantId === "self"
+      ? state.voice.localStream
+      : state.voice.remoteStreams[participantId];
+    if (stream) video.srcObject = stream;
+  });
 }
 
 /* ---------------- SERVER / CHANNEL SELECTION ---------------- */
@@ -306,6 +674,189 @@ function openModal(innerHtml) {
 function closeModal() {
   const el = document.getElementById("modal-overlay");
   if (el) el.remove();
+}
+
+function readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(new Error("Não foi possível ler essa imagem."));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function optimizeAvatarFile(file) {
+  if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type) || file.size > 8_000_000) {
+    throw new Error("Escolha uma imagem PNG, JPG, WEBP ou GIF de até 8 MB.");
+  }
+
+  if (file.type === "image/gif") {
+    if (file.size > 500_000) {
+      throw new Error("Para manter a animação, o GIF deve ter no máximo 500 KB.");
+    }
+    return readFileAsDataUrl(file);
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const image = await new Promise((resolve, reject) => {
+      const element = new Image();
+      element.onload = () => resolve(element);
+      element.onerror = () => reject(new Error("Não foi possível abrir essa imagem."));
+      element.src = objectUrl;
+    });
+
+    const sourceSize = Math.min(image.naturalWidth, image.naturalHeight);
+    const sourceX = (image.naturalWidth - sourceSize) / 2;
+    const sourceY = (image.naturalHeight - sourceSize) / 2;
+    const canvas = document.createElement("canvas");
+    canvas.width = 384;
+    canvas.height = 384;
+    const context = canvas.getContext("2d");
+    context.drawImage(image, sourceX, sourceY, sourceSize, sourceSize, 0, 0, 384, 384);
+
+    const optimized = canvas.toDataURL("image/webp", 0.82);
+    if (optimized.length > 900_000) {
+      throw new Error("A imagem continuou muito grande após a otimização.");
+    }
+    return optimized;
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+/* ---------------- MODAL: PERFIL ---------------- */
+function showProfileModal() {
+  let pendingAvatar = state.user.avatar_url || null;
+  const overlay = openModal(`
+    <div class="modal-header profile-modal-header">
+      <h2>Editar perfil</h2>
+      <p>Personalize como você aparece no JanjaFDP.</p>
+    </div>
+    <div class="modal-body">
+      <div class="profile-photo-editor">
+        <div id="profile-avatar-preview"></div>
+        <div>
+          <button class="btn btn-primary" id="choose-avatar">Escolher foto</button>
+          <button class="btn btn-ghost" id="remove-avatar">Remover</button>
+          <input id="avatar-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+          <small id="avatar-help">PNG, JPG, WEBP ou GIF de até 8 MB. A foto será otimizada.</small>
+        </div>
+      </div>
+
+      <label>NOME DE USUÁRIO</label>
+      <input type="text" id="profile-username" maxlength="24" value="${escapeHtml(state.user.username)}" />
+
+      <label>STATUS PERSONALIZADO</label>
+      <input type="text" id="profile-status" maxlength="64" placeholder="O que está acontecendo?" value="${escapeHtml(state.user.custom_status || "")}" />
+
+      <label>SOBRE MIM</label>
+      <textarea id="profile-about" maxlength="190" rows="3" placeholder="Conte um pouco sobre você">${escapeHtml(state.user.about_me || "")}</textarea>
+
+      <label>COR DO AVATAR SEM FOTO</label>
+      <input type="color" id="profile-color" value="${escapeHtml(state.user.avatar_color || "#5865f2")}" />
+
+      <div class="profile-security-title">Segurança</div>
+      <p class="profile-help">Para mudar seu nome ou senha, confirme a senha atual.</p>
+      <label>SENHA ATUAL</label>
+      <input type="password" id="current-password" autocomplete="current-password" />
+      <label>NOVA SENHA</label>
+      <input type="password" id="new-password" minlength="6" autocomplete="new-password" />
+      <label>CONFIRMAR NOVA SENHA</label>
+      <input type="password" id="confirm-password" minlength="6" autocomplete="new-password" />
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" id="cancel-profile">Cancelar</button>
+      <button class="btn btn-primary" id="save-profile">Salvar alterações</button>
+    </div>
+  `);
+
+  const avatarPreview = overlay.querySelector("#profile-avatar-preview");
+  const colorInput = overlay.querySelector("#profile-color");
+  const fileInput = overlay.querySelector("#avatar-file");
+  const chooseAvatarButton = overlay.querySelector("#choose-avatar");
+  const avatarHelp = overlay.querySelector("#avatar-help");
+
+  function renderPreview() {
+    avatarPreview.innerHTML = avatarHtml({
+      ...state.user,
+      username: overlay.querySelector("#profile-username").value || state.user.username,
+      avatar_color: colorInput.value,
+      avatar_url: pendingAvatar,
+    }, 76, { status: true, className: "profile-preview-avatar" });
+  }
+
+  renderPreview();
+  overlay.querySelector("#profile-username").addEventListener("input", renderPreview);
+  colorInput.addEventListener("input", renderPreview);
+  chooseAvatarButton.onclick = () => fileInput.click();
+  overlay.querySelector("#remove-avatar").onclick = () => {
+    pendingAvatar = null;
+    fileInput.value = "";
+    avatarHelp.textContent = "Foto removida. Clique em salvar para confirmar.";
+    renderPreview();
+  };
+  fileInput.onchange = async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    chooseAvatarButton.disabled = true;
+    chooseAvatarButton.textContent = "Otimizando...";
+    try {
+      pendingAvatar = await optimizeAvatarFile(file);
+      avatarHelp.textContent = "Foto pronta para salvar.";
+      renderPreview();
+    } catch (error) {
+      toast(error.message);
+      fileInput.value = "";
+    } finally {
+      chooseAvatarButton.disabled = false;
+      chooseAvatarButton.textContent = "Escolher foto";
+    }
+  };
+
+  overlay.querySelector("#cancel-profile").onclick = closeModal;
+  overlay.querySelector("#save-profile").onclick = async () => {
+    const newPassword = overlay.querySelector("#new-password").value;
+    const confirmation = overlay.querySelector("#confirm-password").value;
+    if (newPassword !== confirmation) {
+      toast("A confirmação da nova senha não confere.");
+      return;
+    }
+
+    const saveButton = overlay.querySelector("#save-profile");
+    saveButton.disabled = true;
+    saveButton.textContent = "Salvando...";
+    try {
+      const data = await api("/auth/profile", {
+        method: "PATCH",
+        body: {
+          username: overlay.querySelector("#profile-username").value.trim(),
+          avatar_color: colorInput.value,
+          avatar_url: pendingAvatar,
+          custom_status: overlay.querySelector("#profile-status").value.trim(),
+          about_me: overlay.querySelector("#profile-about").value.trim(),
+          current_password: overlay.querySelector("#current-password").value,
+          new_password: newPassword,
+        },
+      });
+
+      saveUser(data.user, data.token);
+      if (state.voice.channelId) leaveVoiceChannel();
+      if (state.socket) state.socket.disconnect();
+      connectSocket();
+      if (state.currentServerId) {
+        state.serverDetail = await api(`/servers/${state.currentServerId}`);
+        state.servers = await api("/servers");
+      }
+      closeModal();
+      renderApp();
+      toast("Perfil atualizado com sucesso.");
+    } catch (error) {
+      toast(error.message);
+      saveButton.disabled = false;
+      saveButton.textContent = "Salvar alterações";
+    }
+  };
 }
 
 /* ---------------- MODAL: CREATE SERVER ---------------- */
@@ -508,7 +1059,7 @@ function renderMembersTab(body) {
     row.className = "list-row";
     row.innerHTML = `
       <div style="display:flex; align-items:center; gap:10px;">
-        <div class="avatar" style="width:32px;height:32px;background:${m.avatar_color};font-size:12px;">${initials(m.username)}</div>
+        ${avatarHtml(m, 32)}
         <div>
           <div style="color:var(--text-bright); font-size:14px;">${escapeHtml(m.username)} ${m.is_owner ? "👑" : ""}</div>
           <div style="font-size:12px; color:var(--text-muted);">${m.roles.map((r) => escapeHtml(r.name)).join(", ") || "sem cargos"}</div>
@@ -676,39 +1227,55 @@ function renderApp() {
   const sd = state.serverDetail;
 
   appRoot.innerHTML = `
-    <div class="server-rail" id="server-rail"></div>
-    ${sd ? `
-    <div class="sidebar">
-      <div class="sidebar-header" id="sidebar-server-name">${escapeHtml(sd.name)} <span style="font-size:11px;">⚙️</span></div>
-      <div class="sidebar-body" id="channel-list"></div>
-      ${state.voice.channelId ? `<div class="voice-bar" id="voice-bar"></div>` : ""}
-      <div class="user-panel">
-        <div class="user-panel-left">
-          <div class="avatar" style="width:32px;height:32px;background:${state.user.avatar_color};font-size:12px;">${initials(state.user.username)}
-            <span class="status-dot" style="width:8px;height:8px;background:var(--green);"></span>
-          </div>
-          <div>
-            <div class="uname">${escapeHtml(state.user.username)}</div>
-            <div class="utag">Online</div>
+    <header class="app-topbar">
+      <div class="app-brand" aria-label="JanjaFDP">
+        <span class="brand-mark">J</span>
+        <span class="brand-word">Janja<strong>FDP</strong></span>
+      </div>
+      <button class="topbar-profile" id="brand-profile-btn" title="Editar perfil">
+        ${avatarHtml(state.user, 26)}
+        <span>${escapeHtml(state.user.username)}</span>
+      </button>
+    </header>
+    <div class="app-shell">
+      <div class="server-rail" id="server-rail"></div>
+      ${sd ? `
+      <div class="sidebar">
+        <div class="sidebar-header" id="sidebar-server-name">${escapeHtml(sd.name)} <span style="font-size:11px;">⚙️</span></div>
+        <div class="sidebar-body" id="channel-list"></div>
+        ${state.voice.channelId ? `<div class="voice-bar" id="voice-bar"></div>` : ""}
+        <div class="user-panel">
+          <button class="user-panel-left" id="open-profile-panel" title="Editar perfil">
+            ${avatarHtml(state.user, 32, { status: true })}
+            <div class="user-panel-copy">
+              <div class="uname">${escapeHtml(state.user.username)}</div>
+              <div class="utag">${escapeHtml(state.user.custom_status || "Online")}</div>
+            </div>
+          </button>
+          <div class="user-panel-actions">
+            <button class="icon-btn" id="profile-settings-btn" title="Editar perfil">⚙️</button>
+            <button class="icon-btn" id="logout-btn" title="Sair">⏻</button>
           </div>
         </div>
-        <button class="icon-btn" id="logout-btn" title="Sair">⏻</button>
       </div>
-    </div>
-    <div class="chat-main" id="chat-main"></div>
-    <div class="members-sidebar" id="members-sidebar"></div>
-    ` : `
-    <div class="chat-main" style="align-items:center; justify-content:center; display:flex;">
-      <div style="text-align:center; color:var(--text-muted);">
-        <h2 style="color:var(--text-bright);">Você ainda não tem servidores</h2>
-        <p>Crie um novo ou entre com um código de convite.</p>
+      <div class="chat-main" id="chat-main"></div>
+      <div class="members-sidebar" id="members-sidebar"></div>
+      ` : `
+      <div class="chat-main" style="align-items:center; justify-content:center; display:flex;">
+        <div style="text-align:center; color:var(--text-muted);">
+          <h2 style="color:var(--text-bright);">Você ainda não tem servidores</h2>
+          <p>Crie um novo ou entre com um código de convite.</p>
+        </div>
       </div>
+      `}
     </div>
-    `}
   `;
 
   renderServerRail();
   document.getElementById("logout-btn")?.addEventListener("click", logout);
+  document.getElementById("brand-profile-btn")?.addEventListener("click", showProfileModal);
+  document.getElementById("open-profile-panel")?.addEventListener("click", showProfileModal);
+  document.getElementById("profile-settings-btn")?.addEventListener("click", showProfileModal);
   document.getElementById("sidebar-server-name")?.addEventListener("click", () => showServerSettingsModal("overview"));
 
   if (sd) {
@@ -794,8 +1361,15 @@ function renderChannelList() {
       if (type === "voice" && state.voice.channelId === ch.id) {
         const partWrap = document.createElement("div");
         partWrap.className = "voice-participants";
-        partWrap.innerHTML = `<div class="voice-participant">🎙️ ${escapeHtml(state.user.username)} (você)</div>` +
-          Object.values(state.voice.participants).map((n) => `<div class="voice-participant">🎙️ ${escapeHtml(n)}</div>`).join("");
+        partWrap.innerHTML = `
+          <div class="voice-participant">${avatarHtml(state.user, 20)} <span>${escapeHtml(state.user.username)} (você)</span></div>
+          ${Object.values(state.voice.participants).map((participant) => `
+            <div class="voice-participant">
+              ${avatarHtml(participant, 20)}
+              <span>${escapeHtml(participant.username || "Participante")}</span>
+            </div>
+          `).join("")}
+        `;
         container.appendChild(partWrap);
       }
     });
@@ -810,12 +1384,16 @@ function renderVoiceBar() {
   if (!bar) return;
   const ch = state.serverDetail.channels.find((c) => c.id === state.voice.channelId);
   bar.innerHTML = `
-    <div class="voice-bar-title">🔊 Conectado a ${ch ? escapeHtml(ch.name) : "voz"}</div>
+    <button class="voice-bar-title" id="open-call-view">
+      <span class="voice-live-dot"></span>
+      <span><strong>Conectado</strong><small>${ch ? escapeHtml(ch.name) : "voz"} · abrir chamada</small></span>
+    </button>
     <div class="voice-bar-controls">
-      <button id="mute-btn" class="${state.voice.muted ? "muted" : ""}">${state.voice.muted ? "Ativar mic" : "Mudo"}</button>
+      <button id="mute-btn" class="${state.voice.muted ? "muted" : ""}">${state.voice.muted ? "Ativar mic" : "Mutar"}</button>
       <button id="leave-voice-btn" class="leave">Sair</button>
     </div>
   `;
+  bar.querySelector("#open-call-view").onclick = openVoiceCall;
   bar.querySelector("#mute-btn").onclick = toggleMute;
   bar.querySelector("#leave-voice-btn").onclick = leaveVoiceChannel;
 }
@@ -888,11 +1466,13 @@ function renderMessages() {
   let lastAuthor = null;
   msgs.forEach((m) => {
     const grouped = lastAuthor === m.user_id;
+    const member = sd.members.find((candidate) => candidate.user_id === m.user_id);
+    const messageProfile = member ? { ...m, ...member } : m;
     lastAuthor = m.user_id;
     html += `
       <div class="message-row">
         <div class="avatar-slot">
-          ${grouped ? "" : `<div class="avatar" style="width:40px;height:40px;background:${m.avatar_color};">${initials(m.username)}</div>`}
+          ${grouped ? "" : avatarHtml(messageProfile, 40)}
         </div>
         <div class="message-content">
           ${grouped ? "" : `<div class="message-head"><span class="message-author">${escapeHtml(m.username)}</span><span class="message-time">${fmtTime(m.created_at)}</span></div>`}
@@ -915,8 +1495,11 @@ function renderMembersSidebar() {
     row.className = "member-row";
     const topRole = m.roles[0];
     row.innerHTML = `
-      <div class="avatar" style="width:28px;height:28px;background:${m.avatar_color};font-size:11px;">${initials(m.username)}</div>
-      <span class="mname" style="color:${topRole ? topRole.color : "var(--text-normal)"};">${m.is_owner ? "👑 " : ""}${escapeHtml(m.username)}</span>
+      ${avatarHtml(m, 28, { status: true })}
+      <div class="member-copy">
+        <span class="mname" style="color:${topRole ? topRole.color : "var(--text-normal)"};">${m.is_owner ? "👑 " : ""}${escapeHtml(m.username)}</span>
+        ${m.custom_status ? `<small>${escapeHtml(m.custom_status)}</small>` : ""}
+      </div>
     `;
     container.appendChild(row);
   });
