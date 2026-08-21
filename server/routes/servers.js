@@ -2,7 +2,7 @@ const express = require("express");
 const { nanoid } = require("nanoid");
 const db = require("../db/db");
 const { requireAuth } = require("../middleware/auth");
-const { isOwner, hasPermission, getMembership } = require("../db/permissions");
+const { isOwner, hasPermission, getMembership, getPermissions } = require("../db/permissions");
 
 const router = express.Router();
 router.use(requireAuth);
@@ -98,7 +98,13 @@ router.get("/:id", (req, res) => {
       return { ...m, roles: memberRoles, is_owner: m.user_id === server.owner_id };
     });
 
-  res.json({ ...server, channels, roles, members });
+  res.json({
+    ...server,
+    channels,
+    roles,
+    members,
+    current_user_permissions: getPermissions(serverId, req.user.id),
+  });
 });
 
 /** Edita nome/ícone do servidor — requer permissão can_manage_server */

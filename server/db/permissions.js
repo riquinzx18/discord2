@@ -1,5 +1,13 @@
 const db = require("./db");
 
+const PERMISSION_COLUMNS = [
+  "can_manage_server",
+  "can_manage_roles",
+  "can_manage_channels",
+  "can_kick_members",
+  "can_manage_messages",
+];
+
 /** Retorna true se o usuário é dono do servidor */
 function isOwner(serverId, userId) {
   const row = db.prepare("SELECT owner_id FROM servers WHERE id = ?").get(serverId);
@@ -19,6 +27,7 @@ function getMembership(serverId, userId) {
  * Caso contrário, OR entre todos os cargos atribuídos ao membro.
  */
 function hasPermission(serverId, userId, permissionColumn) {
+  if (!PERMISSION_COLUMNS.includes(permissionColumn)) return false;
   if (isOwner(serverId, userId)) return true;
   const member = getMembership(serverId, userId);
   if (!member) return false;
@@ -33,4 +42,14 @@ function hasPermission(serverId, userId, permissionColumn) {
   return row.cnt > 0;
 }
 
-module.exports = { isOwner, getMembership, hasPermission };
+function getPermissions(serverId, userId) {
+  const owner = isOwner(serverId, userId);
+  return {
+    is_owner: owner,
+    ...Object.fromEntries(
+      PERMISSION_COLUMNS.map((permission) => [permission, owner || hasPermission(serverId, userId, permission)])
+    ),
+  };
+}
+
+module.exports = { PERMISSION_COLUMNS, isOwner, getMembership, hasPermission, getPermissions };

@@ -16,6 +16,9 @@ router.delete("/server/:serverId/:memberId", (req, res) => {
   }
   const member = db.prepare("SELECT * FROM server_members WHERE id = ? AND server_id = ?").get(memberId, serverId);
   if (!member) return res.status(404).json({ error: "Membro não encontrado" });
+  if (member.user_id === req.user.id) {
+    return res.status(400).json({ error: "Use a opção de sair do servidor para remover sua própria conta" });
+  }
   if (isOwner(serverId, member.user_id)) {
     return res.status(400).json({ error: "Não é possível remover o dono do servidor" });
   }

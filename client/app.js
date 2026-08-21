@@ -12,14 +12,31 @@ function createVoiceState() {
     pcs: {},
     localStream: null,
     muted: false,
+    deafened: false,
     cameraEnabled: false,
+    screenSharing: false,
+    activeVideoSource: "none",
+    cameraTrack: null,
+    screenTrack: null,
+    screenAudioTracks: [],
+    videoSettings: { quality: null, fps: null },
+    screenPreferences: { source: "monitor", quality: "1080p", fps: 60, audio: true },
     participants: {},
     remoteStreams: {},
     speaking: {},
     monitors: {},
     callOpen: false,
+    focusedParticipantId: null,
+    soundContext: null,
   };
 }
+
+const VIDEO_PRESETS = {
+  "2160p": { width: 3840, height: 2160, label: "4K" },
+  "1440p": { width: 2560, height: 1440, label: "2K" },
+  "1080p": { width: 1920, height: 1080, label: "1080p" },
+  "720p": { width: 1280, height: 720, label: "720p" },
+};
 
 function avatarHtml(profile, size = 32, { status = false, className = "" } = {}) {
   const color = /^#[0-9a-f]{6}$/i.test(profile?.avatar_color || "") ? profile.avatar_color : "#5865f2";
@@ -180,6 +197,10 @@ function upsertVoiceParticipant(peer) {
     username: user.username || previous.username || "Participante",
     muted: voiceState.muted ?? previous.muted ?? false,
     camera: voiceState.camera ?? previous.camera ?? false,
+    screen: voiceState.screen ?? previous.screen ?? false,
+    videoSource: voiceState.videoSource || previous.videoSource || "none",
+    quality: voiceState.quality || previous.quality || null,
+    fps: voiceState.fps || previous.fps || null,
   };
   return socketId;
 }
@@ -188,6 +209,32 @@ function refreshVoiceSurfaces() {
   if (document.getElementById("voice-bar")) renderVoiceBar();
   if (document.getElementById("channel-list")) renderChannelList();
   if (document.getElementById("voice-call-overlay")) renderVoiceCallGrid();
+}
+
+function playCallSound(kind) {
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (!AudioContextClass) return;
+  try {
+    if (!state.voice.soundContext || state.voice.soundContext.state === "closed") {
+      state.voice.soundContext = new AudioContextClass();
+    }
+    const context = state.voice.soundContext;
+    context.resume().catch(() => {});
+    const notes = kind === "join" ? [523.25, 659.25] : [493.88, 369.99];
+    notes.forEach((frequency, index) => {
+      const oscillator = context.createOscillator();
+      const gain = context.createGain();
+      const start = context.currentTime + index * 0.09;
+      oscillator.type = "sine";
+      oscillator.frequency.setValueAtTime(frequency, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.exponentialRampToValueAtTime(0.13, start + 0.012);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.13);
+      oscillator.connect(gain).connect(context.destination);
+      oscillator.start(start);
+      oscillator.stop(start + 0.14);
+    });
+  } catch (error) {}
 }
 
 /* ---------------- SOCKET.IO ---------------- */
@@ -221,6 +268,7 @@ function connectSocket() {
   state.socket.on("voice_user_joined", (peer) => {
     const socketId = upsertVoiceParticipant(peer);
     if (socketId) createPeerConnection(socketId, false);
+    playCallSound("join");
     refreshVoiceSurfaces();
   });
   state.socket.on("voice_user_state", ({ socketId, voiceState }) => {
@@ -229,10 +277,15 @@ function connectSocket() {
     Object.assign(participant, {
       muted: Boolean(voiceState?.muted),
       camera: Boolean(voiceState?.camera),
+      screen: Boolean(voiceState?.screen),
+      videoSource: voiceState?.videoSource || "none",
+      quality: voiceState?.quality || null,
+      fps: voiceState?.fps || null,
     });
     refreshVoiceSurfaces();
   });
   state.socket.on("voice_user_left", ({ socketId }) => {
+    playCallSound("leave");
     delete state.voice.participants[socketId];
     delete state.voice.remoteStreams[socketId];
     stopSpeakingMonitor(socketId);
@@ -305,7 +358,11 @@ function createPeerConnection(peerId, isInitiator) {
   }
 
   if (state.voice.localStream) {
-    state.voice.localStream.getTracks().forEach((track) => pc.addTrack(track, state.voice.localStream));
+    state.voice.localStream.getTracks().forEach((track) => {
+      const sender = pc.addTrack(track, state.voice.localStream);
+      if (track.kind === "video") sender._janjaVideoSender = true;
+      if (state.voice.screenAudioTracks.includes(track)) sender._janjaScreenAudio = true;
+    });
   }
 
   pc.onicecandidate = (e) => {
@@ -430,11 +487,13 @@ async function joinVoiceChannel(channelId) {
   state.voice.channelId = channelId;
   startSpeakingMonitor("self", state.voice.localStream);
   state.socket.emit("voice_join", { channelId });
+  playCallSound("join");
   renderApp();
 }
 
 function leaveVoiceChannel() {
   if (!state.voice.channelId) return;
+  playCallSound("leave");
   state.socket.emit("voice_leave");
   Object.values(state.voice.pcs).forEach((pc) => pc.close());
   if (state.voice.localStream) state.voice.localStream.getTracks().forEach((t) => t.stop());
@@ -460,32 +519,30 @@ function toggleMute() {
 
 async function toggleCamera() {
   if (!state.voice.localStream) return;
+  if (state.voice.screenSharing) {
+    toast("Pare o compartilhamento de tela antes de trocar para a câmera.");
+    return;
+  }
   try {
     if (state.voice.cameraEnabled) {
-      state.voice.cameraEnabled = false;
-      removeLocalVideoTracks();
+      await clearOutgoingVideo({ stopCamera: true, stopScreen: false });
     } else {
       const cameraStream = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: "user" },
+        video: {
+          width: { ideal: 3840, max: 3840 },
+          height: { ideal: 2160, max: 2160 },
+          frameRate: { ideal: 60, max: 60 },
+          facingMode: "user",
+          resizeMode: "none",
+        },
       });
       const videoTrack = cameraStream.getVideoTracks()[0];
       if (!videoTrack) throw new Error("Nenhuma câmera foi encontrada.");
-      state.voice.localStream.addTrack(videoTrack);
-      Object.values(state.voice.pcs).forEach((pc) => pc.addTrack(videoTrack, state.voice.localStream));
-      videoTrack.addEventListener("ended", async () => {
-        if (!state.voice.localStream?.getVideoTracks().includes(videoTrack)) return;
-        state.voice.cameraEnabled = false;
-        removeLocalVideoTracks();
-        emitVoiceState();
-        await renegotiateVoicePeers();
-        renderVoiceCallGrid();
-        renderVoiceCallControls();
-      });
-      state.voice.cameraEnabled = true;
+      videoTrack.contentHint = "detail";
+      state.voice.cameraTrack = videoTrack;
+      await setOutgoingVideoTrack(videoTrack, "camera");
+      videoTrack.addEventListener("ended", () => clearOutgoingVideo({ stopCamera: false, stopScreen: false }));
     }
-
-    emitVoiceState();
-    await renegotiateVoicePeers();
     renderVoiceCallGrid();
     renderVoiceCallControls();
   } catch (error) {
@@ -493,19 +550,220 @@ async function toggleCamera() {
   }
 }
 
-function removeLocalVideoTracks() {
+function qualityFromSettings(settings = {}) {
+  const height = Number(settings.height || 0);
+  if (height >= 2000) return "2160p";
+  if (height >= 1300) return "1440p";
+  if (height >= 900) return "1080p";
+  return height ? "720p" : null;
+}
+
+async function optimizeVideoSender(sender, quality, fps) {
+  if (!sender?.setParameters) return;
+  const bitrateByQuality = {
+    "2160p": 20_000_000,
+    "1440p": 10_000_000,
+    "1080p": 6_000_000,
+    "720p": 3_000_000,
+  };
+  try {
+    const parameters = sender.getParameters();
+    if (!parameters.encodings?.length) parameters.encodings = [{}];
+    parameters.encodings[0].maxBitrate = bitrateByQuality[quality] || bitrateByQuality["1080p"];
+    parameters.encodings[0].maxFramerate = fps || 60;
+    parameters.degradationPreference = "maintain-resolution";
+    await sender.setParameters(parameters);
+  } catch (error) {
+    console.warn("O navegador não aceitou os parâmetros máximos de vídeo", error);
+  }
+}
+
+async function setOutgoingVideoTrack(track, source) {
+  if (!state.voice.localStream || !track) return;
+  state.voice.localStream.getVideoTracks().forEach((current) => {
+    state.voice.localStream.removeTrack(current);
+  });
+  state.voice.localStream.addTrack(track);
+
+  let needsRenegotiation = false;
+  const settings = track.getSettings?.() || {};
+  const quality = qualityFromSettings(settings);
+  const fps = settings.frameRate ? Math.round(settings.frameRate) : null;
+  await Promise.all(Object.values(state.voice.pcs).map(async (pc) => {
+    const sender = pc.getSenders().find((candidate) => candidate.track?.kind === "video" || candidate._janjaVideoSender);
+    if (sender) {
+      sender._janjaVideoSender = true;
+      await sender.replaceTrack(track);
+      await optimizeVideoSender(sender, quality, fps);
+    } else {
+      const created = pc.addTrack(track, state.voice.localStream);
+      created._janjaVideoSender = true;
+      await optimizeVideoSender(created, quality, fps);
+      needsRenegotiation = true;
+    }
+  }));
+
+  state.voice.activeVideoSource = source;
+  state.voice.cameraEnabled = source === "camera";
+  state.voice.screenSharing = source === "screen";
+  state.voice.videoSettings = {
+    quality,
+    fps,
+  };
+  emitVoiceState();
+  if (needsRenegotiation) await renegotiateVoicePeers();
+}
+
+async function clearOutgoingVideo({ stopCamera = true, stopScreen = true } = {}) {
   if (!state.voice.localStream) return;
-  Object.values(state.voice.pcs).forEach((pc) => {
-    pc.getSenders()
-      .filter((sender) => sender.track?.kind === "video")
-      .forEach((sender) => {
-        try { pc.removeTrack(sender); } catch (error) {}
+  state.voice.localStream.getVideoTracks().forEach((track) => state.voice.localStream.removeTrack(track));
+  await Promise.all(Object.values(state.voice.pcs).map(async (pc) => {
+    const sender = pc.getSenders().find((candidate) => candidate.track?.kind === "video" || candidate._janjaVideoSender);
+    if (sender) {
+      sender._janjaVideoSender = true;
+      await sender.replaceTrack(null).catch(() => {});
+    }
+  }));
+  if (stopCamera && state.voice.cameraTrack?.readyState === "live") state.voice.cameraTrack.stop();
+  if (stopScreen && state.voice.screenTrack?.readyState === "live") state.voice.screenTrack.stop();
+  if (stopCamera) state.voice.cameraTrack = null;
+  if (stopScreen) state.voice.screenTrack = null;
+  state.voice.cameraEnabled = false;
+  state.voice.screenSharing = false;
+  state.voice.activeVideoSource = "none";
+  state.voice.videoSettings = { quality: null, fps: null };
+  emitVoiceState();
+  renderVoiceCallGrid();
+  renderVoiceCallControls();
+}
+
+function showScreenShareModal() {
+  if (!state.voice.channelId) return;
+  const preferences = state.voice.screenPreferences;
+  const overlay = openModal(`
+    <div class="modal-header">
+      <h2>Compartilhar tela</h2>
+      <p>O navegador mostrará o seletor final de tela, janela ou aba.</p>
+    </div>
+    <div class="modal-body screen-share-settings">
+      <label>FONTE PREFERIDA</label>
+      <select id="share-source">
+        <option value="monitor" ${preferences.source === "monitor" ? "selected" : ""}>Tela inteira</option>
+        <option value="window" ${preferences.source === "window" ? "selected" : ""}>Janela específica</option>
+        <option value="browser" ${preferences.source === "browser" ? "selected" : ""}>Aba do navegador</option>
+      </select>
+      <div class="media-settings-grid">
+        <div>
+          <label>QUALIDADE</label>
+          <select id="share-quality">
+            <option value="2160p" ${preferences.quality === "2160p" ? "selected" : ""}>4K — 3840×2160</option>
+            <option value="1440p" ${preferences.quality === "1440p" ? "selected" : ""}>2K — 2560×1440</option>
+            <option value="1080p" ${preferences.quality === "1080p" ? "selected" : ""}>Full HD — 1920×1080</option>
+            <option value="720p" ${preferences.quality === "720p" ? "selected" : ""}>HD — 1280×720</option>
+          </select>
+        </div>
+        <div>
+          <label>QUADROS POR SEGUNDO</label>
+          <select id="share-fps">
+            <option value="60" ${preferences.fps === 60 ? "selected" : ""}>60 FPS</option>
+            <option value="30" ${preferences.fps === 30 ? "selected" : ""}>30 FPS</option>
+            <option value="15" ${preferences.fps === 15 ? "selected" : ""}>15 FPS</option>
+          </select>
+        </div>
+      </div>
+      <div class="checkbox-row">
+        <input type="checkbox" id="share-audio" ${preferences.audio ? "checked" : ""} />
+        <label for="share-audio" class="normal-label">Compartilhar áudio quando disponível</label>
+      </div>
+      <p class="profile-help">4K e 60 FPS dependem do monitor, navegador e conexão de todos na chamada.</p>
+    </div>
+    <div class="modal-footer">
+      <button class="btn btn-ghost" id="cancel-share">Cancelar</button>
+      <button class="btn btn-primary" id="start-share">Escolher tela</button>
+    </div>
+  `);
+  overlay.querySelector("#cancel-share").onclick = closeModal;
+  overlay.querySelector("#start-share").onclick = async () => {
+    const options = {
+      source: overlay.querySelector("#share-source").value,
+      quality: overlay.querySelector("#share-quality").value,
+      fps: Number(overlay.querySelector("#share-fps").value),
+      audio: overlay.querySelector("#share-audio").checked,
+    };
+    state.voice.screenPreferences = options;
+    closeModal();
+    await startScreenShare(options);
+  };
+}
+
+async function startScreenShare(options) {
+  if (!navigator.mediaDevices?.getDisplayMedia) {
+    toast("Este navegador não oferece compartilhamento de tela.");
+    return;
+  }
+  const preset = VIDEO_PRESETS[options.quality] || VIDEO_PRESETS["1080p"];
+  try {
+    const displayStream = await navigator.mediaDevices.getDisplayMedia({
+      video: {
+        displaySurface: options.source,
+        width: { ideal: preset.width, max: preset.width },
+        height: { ideal: preset.height, max: preset.height },
+        frameRate: { ideal: options.fps, max: options.fps },
+      },
+      audio: options.audio,
+      preferCurrentTab: options.source === "browser",
+      selfBrowserSurface: "exclude",
+      surfaceSwitching: "include",
+      systemAudio: options.audio ? "include" : "exclude",
+    });
+    const screenTrack = displayStream.getVideoTracks()[0];
+    if (!screenTrack) throw new Error("Nenhuma tela foi selecionada.");
+    screenTrack.contentHint = "detail";
+    state.voice.screenTrack = screenTrack;
+    await setOutgoingVideoTrack(screenTrack, "screen");
+    state.voice.screenAudioTracks = displayStream.getAudioTracks();
+    if (state.voice.screenAudioTracks.length) {
+      state.voice.screenAudioTracks.forEach((track) => {
+        state.voice.localStream.addTrack(track);
+        Object.values(state.voice.pcs).forEach((pc) => {
+          const sender = pc.addTrack(track, state.voice.localStream);
+          sender._janjaScreenAudio = true;
+        });
       });
+      await renegotiateVoicePeers();
+    }
+    screenTrack.addEventListener("ended", () => stopScreenShare());
+    renderVoiceCallGrid();
+    renderVoiceCallControls();
+  } catch (error) {
+    if (error.name !== "NotAllowedError") toast("Não foi possível compartilhar: " + error.message);
+  }
+}
+
+async function stopScreenShare() {
+  if (!state.voice.screenSharing && !state.voice.screenTrack) return;
+  const cameraTrack = state.voice.cameraTrack;
+  if (state.voice.screenTrack?.readyState === "live") state.voice.screenTrack.stop();
+  state.voice.screenTrack = null;
+  const hadScreenAudio = state.voice.screenAudioTracks.length > 0;
+  state.voice.screenAudioTracks.forEach((track) => {
+    if (track.readyState === "live") track.stop();
+    state.voice.localStream?.removeTrack(track);
   });
-  state.voice.localStream.getVideoTracks().forEach((track) => {
-    if (track.readyState !== "ended") track.stop();
-    state.voice.localStream.removeTrack(track);
+  state.voice.screenAudioTracks = [];
+  Object.values(state.voice.pcs).forEach((pc) => {
+    pc.getSenders().filter((sender) => sender._janjaScreenAudio).forEach((sender) => {
+      try { pc.removeTrack(sender); } catch (error) {}
+    });
   });
+  if (hadScreenAudio) await renegotiateVoicePeers();
+  if (cameraTrack?.readyState === "live") {
+    await setOutgoingVideoTrack(cameraTrack, "camera");
+  } else {
+    await clearOutgoingVideo({ stopCamera: false, stopScreen: false });
+  }
+  renderVoiceCallGrid();
+  renderVoiceCallControls();
 }
 
 async function renegotiateVoicePeers() {
@@ -519,6 +777,10 @@ function emitVoiceState() {
   state.socket.emit("voice_state", {
     muted: state.voice.muted,
     camera: state.voice.cameraEnabled,
+    screen: state.voice.screenSharing,
+    videoSource: state.voice.activeVideoSource,
+    quality: state.voice.videoSettings.quality,
+    fps: state.voice.videoSettings.fps,
   });
 }
 
@@ -538,12 +800,17 @@ function openVoiceCall() {
           <strong>${escapeHtml(channel?.name || "Sala de voz")}</strong>
           <small>Conectado por voz</small>
         </div>
-        <button class="call-close" id="close-call-view" title="Fechar visualização">×</button>
+        <div class="call-view-actions">
+          <button class="call-view-btn" id="call-grid-btn" title="Modo grade">▦</button>
+          <button class="call-view-btn" id="call-fullscreen-btn" title="Tela cheia">⛶</button>
+          <button class="call-close" id="close-call-view" title="Fechar visualização">×</button>
+        </div>
       </header>
       <div class="voice-call-grid" id="voice-call-grid"></div>
       <footer class="voice-call-controls">
         <button class="call-control" id="call-mute-btn" title="Microfone"></button>
         <button class="call-control" id="call-camera-btn" title="Câmera"></button>
+        <button class="call-control call-share" id="call-share-btn" title="Compartilhar tela"></button>
         <button class="call-control call-disconnect" id="call-disconnect-btn" title="Desconectar">☎</button>
       </footer>
     </section>
@@ -552,6 +819,21 @@ function openVoiceCall() {
   overlay.querySelector("#close-call-view").onclick = closeVoiceCall;
   overlay.querySelector("#call-mute-btn").onclick = toggleMute;
   overlay.querySelector("#call-camera-btn").onclick = toggleCamera;
+  overlay.querySelector("#call-share-btn").onclick = () => {
+    if (state.voice.screenSharing) stopScreenShare();
+    else showScreenShareModal();
+  };
+  overlay.querySelector("#call-grid-btn").onclick = () => {
+    state.voice.focusedParticipantId = null;
+    renderVoiceCallGrid();
+  };
+  overlay.querySelector("#call-fullscreen-btn").onclick = async () => {
+    const callWindow = overlay.querySelector(".voice-call-window");
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen();
+      else await callWindow.requestFullscreen();
+    } catch (error) { toast("Tela cheia não está disponível neste navegador."); }
+  };
   overlay.querySelector("#call-disconnect-btn").onclick = leaveVoiceChannel;
   renderVoiceCallGrid();
   renderVoiceCallControls();
@@ -565,6 +847,7 @@ function closeVoiceCall() {
 function renderVoiceCallControls() {
   const muteButton = document.getElementById("call-mute-btn");
   const cameraButton = document.getElementById("call-camera-btn");
+  const shareButton = document.getElementById("call-share-btn");
   if (muteButton) {
     muteButton.classList.toggle("disabled", state.voice.muted);
     muteButton.textContent = state.voice.muted ? "🔇" : "🎙️";
@@ -574,6 +857,11 @@ function renderVoiceCallControls() {
     cameraButton.classList.toggle("active", state.voice.cameraEnabled);
     cameraButton.textContent = state.voice.cameraEnabled ? "📹" : "📷";
     cameraButton.title = state.voice.cameraEnabled ? "Desligar câmera" : "Ligar câmera";
+  }
+  if (shareButton) {
+    shareButton.classList.toggle("active", state.voice.screenSharing);
+    shareButton.textContent = state.voice.screenSharing ? "⏹" : "🖥️";
+    shareButton.title = state.voice.screenSharing ? "Parar compartilhamento" : "Compartilhar tela";
   }
 }
 
@@ -586,6 +874,10 @@ function renderVoiceCallGrid() {
       user: state.user,
       stream: state.voice.localStream,
       camera: state.voice.cameraEnabled,
+      screen: state.voice.screenSharing,
+      videoSource: state.voice.activeVideoSource,
+      quality: state.voice.videoSettings.quality,
+      fps: state.voice.videoSettings.fps,
       muted: state.voice.muted,
       self: true,
     },
@@ -594,24 +886,33 @@ function renderVoiceCallGrid() {
       user: participant,
       stream: state.voice.remoteStreams[id],
       camera: Boolean(participant.camera),
+      screen: Boolean(participant.screen),
+      videoSource: participant.videoSource,
+      quality: participant.quality,
+      fps: participant.fps,
       muted: Boolean(participant.muted),
       self: false,
     })),
   ];
 
-  grid.className = `voice-call-grid participant-count-${Math.min(participants.length, 6)}`;
+  const focusedId = state.voice.focusedParticipantId;
+  grid.className = `voice-call-grid participant-count-${Math.min(participants.length, 6)} ${focusedId ? "focus-mode" : ""}`;
   grid.innerHTML = participants.map((participant) => {
-    const hasLiveVideo = participant.camera && participant.stream?.getVideoTracks().some(
+    const hasLiveVideo = (participant.camera || participant.screen) && participant.stream?.getVideoTracks().some(
       (track) => track.readyState === "live" && track.enabled
     );
+    const qualityLabel = participant.quality
+      ? `${VIDEO_PRESETS[participant.quality]?.label || participant.quality}${participant.fps ? ` · ${participant.fps} FPS` : ""}`
+      : "";
     return `
-      <article class="voice-participant-card ${state.voice.speaking[participant.id] ? "speaking" : ""}"
+      <article class="voice-participant-card ${state.voice.speaking[participant.id] ? "speaking" : ""} ${participant.screen ? "screen-sharing" : ""} ${focusedId === participant.id ? "focused" : ""}"
                data-participant-id="${escapeHtml(participant.id)}">
         <div class="participant-media">
           ${hasLiveVideo
-            ? `<video class="${participant.self ? "self-video" : ""}" data-video-id="${escapeHtml(participant.id)}" autoplay playsinline muted></video>`
+            ? `<video class="${participant.self && !participant.screen ? "self-video" : ""} ${participant.screen ? "screen-video" : ""}" data-video-id="${escapeHtml(participant.id)}" autoplay playsinline muted></video>`
             : avatarHtml(participant.user, 104, { className: "call-avatar" })}
         </div>
+        ${participant.screen ? `<div class="screen-badge">AO VIVO · TELA${qualityLabel ? ` · ${qualityLabel}` : ""}</div>` : ""}
         <div class="participant-info">
           <span>${escapeHtml(participant.user?.username || "Participante")}${participant.self ? " (você)" : ""}</span>
           ${participant.muted ? '<span class="participant-muted" title="Microfone desativado">🔇</span>' : ""}
@@ -626,6 +927,14 @@ function renderVoiceCallGrid() {
       ? state.voice.localStream
       : state.voice.remoteStreams[participantId];
     if (stream) video.srcObject = stream;
+  });
+  grid.querySelectorAll(".voice-participant-card").forEach((card) => {
+    card.onclick = () => {
+      state.voice.focusedParticipantId = state.voice.focusedParticipantId === card.dataset.participantId
+        ? null
+        : card.dataset.participantId;
+      renderVoiceCallGrid();
+    };
   });
 }
 
@@ -914,14 +1223,20 @@ function showJoinServerModal() {
 function showServerSettingsModal(tab = "overview") {
   const sd = state.serverDetail;
   const isOwner = sd.owner_id === state.user.id;
+  const canManageRoles = isOwnerOrHasPerm("can_manage_roles");
+  const canManageMembers = canManageRoles || isOwnerOrHasPerm("can_kick_members");
+  const allowedTabs = new Set(["overview", "invite"]);
+  if (canManageRoles) allowedTabs.add("roles");
+  if (canManageMembers) allowedTabs.add("members");
+  if (!allowedTabs.has(tab)) tab = "overview";
 
   const overlay = openModal(`
     <div class="modal-header">
       <h2>Configurações do servidor</h2>
       <div class="tab-row">
         <button class="tab-btn ${tab === "overview" ? "active" : ""}" data-tab="overview">Visão geral</button>
-        <button class="tab-btn ${tab === "roles" ? "active" : ""}" data-tab="roles">Cargos</button>
-        <button class="tab-btn ${tab === "members" ? "active" : ""}" data-tab="members">Membros</button>
+        ${canManageRoles ? `<button class="tab-btn ${tab === "roles" ? "active" : ""}" data-tab="roles">Cargos</button>` : ""}
+        ${canManageMembers ? `<button class="tab-btn ${tab === "members" ? "active" : ""}" data-tab="members">Membros</button>` : ""}
         <button class="tab-btn ${tab === "invite" ? "active" : ""}" data-tab="invite">Convites</button>
       </div>
     </div>
@@ -941,15 +1256,18 @@ function showServerSettingsModal(tab = "overview") {
 
 function renderOverviewTab(body, isOwner) {
   const sd = state.serverDetail;
+  const canManage = isOwnerOrHasPerm("can_manage_server");
   body.innerHTML = `
     <label>NOME DO SERVIDOR</label>
-    <input type="text" id="edit-server-name" value="${escapeHtml(sd.name)}" />
+    <input type="text" id="edit-server-name" value="${escapeHtml(sd.name)}" ${canManage ? "" : "disabled"} />
+    ${canManage ? "" : '<p class="profile-help">Somente o dono ou alguém autorizado pode alterar o servidor.</p>'}
     <div style="margin-top:20px; display:flex; justify-content:space-between; align-items:center;">
-      <button class="btn btn-primary" id="save-overview">Salvar alterações</button>
+      ${canManage ? '<button class="btn btn-primary" id="save-overview">Salvar alterações</button>' : "<span></span>"}
       ${isOwner ? '<button class="btn btn-danger" id="delete-server">Excluir servidor</button>' : ""}
     </div>
   `;
-  body.querySelector("#save-overview").onclick = async () => {
+  const saveButton = body.querySelector("#save-overview");
+  if (saveButton) saveButton.onclick = async () => {
     const name = body.querySelector("#edit-server-name").value.trim();
     try {
       await api(`/servers/${sd.id}`, { method: "PATCH", body: { name } });
@@ -980,12 +1298,16 @@ const PERM_LABELS = {
 
 function renderRolesTab(body) {
   const sd = state.serverDetail;
+  if (!isOwnerOrHasPerm("can_manage_roles")) return showServerSettingsModal("overview");
+  const owner = sd.owner_id === state.user.id;
   body.innerHTML = `
     <button class="btn btn-primary" id="new-role-btn" style="margin-bottom:12px;">+ Criar cargo</button>
     <div id="roles-list"></div>
   `;
   const list = body.querySelector("#roles-list");
   sd.roles.forEach((role) => {
+    const protectedRole = role.is_default || role.can_manage_server || role.can_manage_roles;
+    const manageable = owner || !protectedRole;
     const row = document.createElement("div");
     row.className = "list-row";
     row.innerHTML = `
@@ -994,8 +1316,8 @@ function renderRolesTab(body) {
         ${escapeHtml(role.name)}
       </span>
       <div style="display:flex; gap:8px;">
-        <button class="btn btn-ghost" data-edit="${role.id}">Editar</button>
-        ${role.is_default ? "" : `<button class="btn btn-ghost" data-del="${role.id}" style="color:var(--red)">Excluir</button>`}
+        ${manageable ? `<button class="btn btn-ghost" data-edit="${role.id}">Editar</button>` : '<span class="pill">Protegido</span>'}
+        ${!role.is_default && manageable ? `<button class="btn btn-ghost" data-del="${role.id}" style="color:var(--red)">Excluir</button>` : ""}
       </div>
     `;
     list.appendChild(row);
@@ -1010,6 +1332,12 @@ function renderRolesTab(body) {
 }
 
 function showRoleEditModal(role) {
+  if (!isOwnerOrHasPerm("can_manage_roles")) return showServerSettingsModal("overview");
+  const owner = state.serverDetail.owner_id === state.user.id;
+  if (role && !owner && (role.is_default || role.can_manage_server || role.can_manage_roles)) {
+    toast("Somente o dono pode editar este cargo administrativo.");
+    return showServerSettingsModal("roles");
+  }
   const isNew = !role;
   const overlay = openModal(`
     <div class="modal-header"><h2>${isNew ? "Criar cargo" : "Editar cargo"}</h2></div>
@@ -1021,7 +1349,8 @@ function showRoleEditModal(role) {
       <label>PERMISSÕES</label>
       ${Object.entries(PERM_LABELS).map(([key, label]) => `
         <div class="checkbox-row">
-          <input type="checkbox" id="perm-${key}" ${role && role[key] ? "checked" : ""} />
+          <input type="checkbox" id="perm-${key}" ${role && role[key] ? "checked" : ""}
+            ${!owner && (key === "can_manage_server" || key === "can_manage_roles" || !isOwnerOrHasPerm(key)) ? "disabled" : ""} />
           <label for="perm-${key}" style="margin:0; font-weight:400; color:var(--text-normal); text-transform:none; letter-spacing:0;">${label}</label>
         </div>
       `).join("")}
@@ -1055,6 +1384,7 @@ function renderMembersTab(body) {
   body.innerHTML = `<div id="members-list"></div>`;
   const list = body.querySelector("#members-list");
   sd.members.forEach((m) => {
+    const canAlterRoles = canAssign && (sd.owner_id === state.user.id || (!m.is_owner && m.user_id !== state.user.id));
     const row = document.createElement("div");
     row.className = "list-row";
     row.innerHTML = `
@@ -1066,8 +1396,8 @@ function renderMembersTab(body) {
         </div>
       </div>
       <div style="display:flex; gap:8px;">
-        ${canAssign ? `<button class="btn btn-ghost" data-roles="${m.member_id}">Cargos</button>` : ""}
-        ${canKick && !m.is_owner ? `<button class="btn btn-ghost" data-kick="${m.member_id}" style="color:var(--red)">Remover</button>` : ""}
+        ${canAlterRoles ? `<button class="btn btn-ghost" data-roles="${m.member_id}">Cargos</button>` : ""}
+        ${canKick && !m.is_owner && m.user_id !== state.user.id ? `<button class="btn btn-ghost" data-kick="${m.member_id}" style="color:var(--red)">Remover</button>` : ""}
       </div>
     `;
     list.appendChild(row);
@@ -1082,11 +1412,17 @@ function renderMembersTab(body) {
 
 function showAssignRolesModal(member) {
   const sd = state.serverDetail;
+  const owner = sd.owner_id === state.user.id;
+  if (!isOwnerOrHasPerm("can_manage_roles") || (!owner && (member.is_owner || member.user_id === state.user.id))) {
+    toast("Você não pode alterar os cargos deste membro.");
+    return showServerSettingsModal("members");
+  }
   const assignedIds = new Set(member.roles.map((r) => r.id));
+  const manageableRoles = sd.roles.filter((r) => !r.is_default && (owner || (!r.can_manage_server && !r.can_manage_roles)));
   const overlay = openModal(`
     <div class="modal-header"><h2>Cargos de ${escapeHtml(member.username)}</h2></div>
     <div class="modal-body">
-      ${sd.roles.map((r) => `
+      ${manageableRoles.map((r) => `
         <div class="checkbox-row">
           <input type="checkbox" id="assign-${r.id}" ${assignedIds.has(r.id) ? "checked" : ""} />
           <label for="assign-${r.id}" style="margin:0; font-weight:400; text-transform:none; letter-spacing:0; color:${r.color};">${escapeHtml(r.name)}</label>
@@ -1101,7 +1437,7 @@ function showAssignRolesModal(member) {
   overlay.querySelector("#cancel-assign").onclick = () => showServerSettingsModal("members");
   overlay.querySelector("#save-assign").onclick = async () => {
     try {
-      for (const r of sd.roles) {
+      for (const r of manageableRoles) {
         const checked = overlay.querySelector(`#assign-${r.id}`).checked;
         const was = assignedIds.has(r.id);
         if (checked && !was) await api(`/roles/${r.id}/assign/${member.member_id}`, { method: "POST" });
@@ -1115,13 +1451,14 @@ function showAssignRolesModal(member) {
 
 function renderInviteTab(body, isOwner) {
   const sd = state.serverDetail;
+  const canRegenerate = isOwner || isOwnerOrHasPerm("can_manage_server");
   body.innerHTML = `
     <p style="color:var(--text-muted); font-size:14px;">Compartilhe este código para convidar pessoas ao servidor.</p>
     <div class="invite-code-box">
       <span id="invite-code-text">${sd.invite_code}</span>
       <button class="btn btn-ghost" id="copy-invite">Copiar</button>
     </div>
-    ${isOwner ? '<button class="btn btn-danger" id="regen-invite" style="margin-top:16px;">Gerar novo código</button>' : ""}
+    ${canRegenerate ? '<button class="btn btn-danger" id="regen-invite" style="margin-top:16px;">Gerar novo código</button>' : ""}
   `;
   body.querySelector("#copy-invite").onclick = () => {
     navigator.clipboard.writeText(sd.invite_code);
@@ -1146,13 +1483,7 @@ async function refreshBoth() {
 function isOwnerOrHasPerm(permKey) {
   const sd = state.serverDetail;
   if (!sd) return false;
-  if (sd.owner_id === state.user.id) return true;
-  const me = sd.members.find((m) => m.user_id === state.user.id);
-  if (!me) return false;
-  return me.roles.some((r) => {
-    const full = sd.roles.find((rr) => rr.id === r.id);
-    return full && full[permKey];
-  });
+  return Boolean(sd.current_user_permissions?.is_owner || sd.current_user_permissions?.[permKey]);
 }
 
 /* ---------------- CHANNEL CREATE/EDIT/DELETE ---------------- */
@@ -1229,7 +1560,7 @@ function renderApp() {
   appRoot.innerHTML = `
     <header class="app-topbar">
       <div class="app-brand" aria-label="JanjaFDP">
-        <span class="brand-mark">J</span>
+        <img src="/assets/janjafdp-logo.png" class="brand-logo" alt="Logo JanjaFDP" />
         <span class="brand-word">Janja<strong>FDP</strong></span>
       </div>
       <button class="topbar-profile" id="brand-profile-btn" title="Editar perfil">
@@ -1366,7 +1697,7 @@ function renderChannelList() {
           ${Object.values(state.voice.participants).map((participant) => `
             <div class="voice-participant">
               ${avatarHtml(participant, 20)}
-              <span>${escapeHtml(participant.username || "Participante")}</span>
+              <span>${escapeHtml(participant.username || "Participante")}${participant.screen ? " · 🖥️ ao vivo" : participant.camera ? " · 📹" : ""}</span>
             </div>
           `).join("")}
         `;
@@ -1390,11 +1721,16 @@ function renderVoiceBar() {
     </button>
     <div class="voice-bar-controls">
       <button id="mute-btn" class="${state.voice.muted ? "muted" : ""}">${state.voice.muted ? "Ativar mic" : "Mutar"}</button>
+      <button id="share-btn" class="${state.voice.screenSharing ? "active" : ""}">${state.voice.screenSharing ? "Parar tela" : "Tela"}</button>
       <button id="leave-voice-btn" class="leave">Sair</button>
     </div>
   `;
   bar.querySelector("#open-call-view").onclick = openVoiceCall;
   bar.querySelector("#mute-btn").onclick = toggleMute;
+  bar.querySelector("#share-btn").onclick = () => {
+    if (state.voice.screenSharing) stopScreenShare();
+    else showScreenShareModal();
+  };
   bar.querySelector("#leave-voice-btn").onclick = leaveVoiceChannel;
 }
 

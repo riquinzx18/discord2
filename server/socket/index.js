@@ -22,6 +22,20 @@ function publicUser(userId) {
   return { ...row, avatar_url: row.avatar_url || null };
 }
 
+function normalizeVoiceState(value = {}) {
+  const source = ["camera", "screen", "none"].includes(value.videoSource) ? value.videoSource : "none";
+  const quality = ["2160p", "1440p", "1080p", "720p"].includes(value.quality) ? value.quality : null;
+  const fps = [15, 30, 60].includes(Number(value.fps)) ? Number(value.fps) : null;
+  return {
+    muted: Boolean(value.muted),
+    camera: source === "camera",
+    screen: source === "screen",
+    videoSource: source,
+    quality,
+    fps,
+  };
+}
+
 function setupSocket(io) {
   io.use((socket, next) => {
     try {
@@ -40,7 +54,7 @@ function setupSocket(io) {
     return {
       socketId,
       user: publicUser(peerSocket.user.id),
-      voiceState: peerSocket.data.voiceState || { muted: false, camera: false },
+      voiceState: peerSocket.data.voiceState || normalizeVoiceState(),
     };
   }
 
@@ -98,7 +112,7 @@ function setupSocket(io) {
       socket.join(room);
       peers.add(socket.id);
       socket.data.voiceRoom = room;
-      socket.data.voiceState = { muted: false, camera: false };
+      socket.data.voiceState = normalizeVoiceState();
 
       const self = {
         socketId: socket.id,
@@ -109,10 +123,10 @@ function setupSocket(io) {
       socket.to(room).emit("voice_user_joined", self);
     });
 
-    socket.on("voice_state", ({ muted, camera }) => {
+    socket.on("voice_state", (nextState = {}) => {
       const room = socket.data.voiceRoom;
       if (!room) return;
-      socket.data.voiceState = { muted: Boolean(muted), camera: Boolean(camera) };
+      socket.data.voiceState = normalizeVoiceState(nextState);
       socket.to(room).emit("voice_user_state", {
         socketId: socket.id,
         voiceState: socket.data.voiceState,
