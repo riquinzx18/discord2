@@ -1,10 +1,14 @@
 import "./supabase-adapter.js";
+import logoUrl from "./assets/janjafdp-logo.png";
 
 /* ============================================================
    Discord 2 — frontend (vanilla JS, sem build step)
    ============================================================ */
 
 const AVATAR_COLORS = ["#f23f43", "#f0b232", "#23a55a", "#5865f2", "#eb459e", "#faa61a"];
+document.querySelector(".auth-brand-logo")?.setAttribute("src", logoUrl);
+document.getElementById("app-favicon")?.setAttribute("href", logoUrl);
+
 function initials(name) { return (name || "?").slice(0, 2).toUpperCase(); }
 
 function createVoiceState() {
@@ -1582,7 +1586,7 @@ function renderApp() {
   appRoot.innerHTML = `
     <header class="app-topbar">
       <div class="app-brand" aria-label="JanjaFDP">
-        <img src="/assets/janjafdp-logo.png" class="brand-logo" alt="Logo JanjaFDP" />
+        <img src="${logoUrl}" class="brand-logo" alt="Logo JanjaFDP" />
         <span class="brand-word">Janja<strong>FDP</strong></span>
       </div>
       <button class="topbar-profile" id="brand-profile-btn" title="Editar perfil">
